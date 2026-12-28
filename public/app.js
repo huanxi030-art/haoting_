@@ -1017,7 +1017,11 @@
         const res = await fetch("/api/calendar/sync-session", {
           method: "DELETE",
           headers: await internalApiHeaders(),
-          body: JSON.stringify({ calendarEventId: previousCalendarEventId }),
+          // 강사별 캘린더 매핑이 있으면 어느 캘린더에 만든 일정인지 알아야 하므로 강사도 보냅니다.
+          body: JSON.stringify({
+            calendarEventId: previousCalendarEventId,
+            instructor: student.assignedInstructor || "미배정",
+          }),
         });
         if (!res.ok) throw new Error(`delete failed ${res.status}`);
       } catch (err) {
@@ -1085,16 +1089,39 @@
     return { sessionDate: `${map.year}-${map.month}-${map.day}`, time: `${map.hour}:${map.minute}` };
   }
 
-  // 캘린더에 직접 넣는 일정은 이 형식을 반드시 지켜야 회차를 정확히 찾을 수 있습니다:
-  // "[강사명] 학생명 N회차" (예: "[박환희] 홍길동 3회차")
+  // 캘린더에 직접 넣는 표준 형식은 "[강사명] 학생명 N회차" (예: "[박환희] 홍길동 3회차")입니다.
+  // 강사 이름을 빠뜨린 "학생명 N회차" 제목도, 이벤트가 온 캘린더의 instructorHint 또는
+  // 학생 DB의 assignedInstructor 로 담당 강사를 맞춰 파싱해 줍니다.
   const CALENDAR_TITLE_PATTERN = /^\[(.*?)\]\s*(.+?)\s+(\d+)\s*회차\s*$/;
+  const CALENDAR_TITLE_WITHOUT_INSTRUCTOR_PATTERN = /^([^\[\]]+?)\s+(\d+)\s*회차\s*$/;
 
-  function parseCalendarEventTitle(summary) {
-    const match = CALENDAR_TITLE_PATTERN.exec(String(summary || "").trim());
-    if (!match) return null;
-    const sessionNumber = Number(match[3]);
+  function assignedInstructorFromStudentDb(studentName) {
+    const instructors = new Set();
+    state.students.forEach((student) => {
+      if ((student.name || "").trim() !== studentName) return;
+      const assigned = (student.assignedInstructor || "").trim();
+      if (assigned) instructors.add(assigned);
+    });
+    return instructors.size === 1 ? Array.from(instructors)[0] : "";
+  }
+
+  function parseCalendarEventTitle(summary, event) {
+    const text = String(summary || "").trim();
+    const match = CALENDAR_TITLE_PATTERN.exec(text);
+    if (match) {
+      const sessionNumber = Number(match[3]);
+      if (!Number.isInteger(sessionNumber) || sessionNumber <= 0) return null;
+      return { instructor: match[1].trim(), studentName: match[2].trim(), sessionNumber, instructorInferred: false };
+    }
+
+    const bareMatch = CALENDAR_TITLE_WITHOUT_INSTRUCTOR_PATTERN.exec(text);
+    if (!bareMatch) return null;
+    const sessionNumber = Number(bareMatch[2]);
     if (!Number.isInteger(sessionNumber) || sessionNumber <= 0) return null;
-    return { instructor: match[1].trim(), studentName: match[2].trim(), sessionNumber };
+    const studentName = bareMatch[1].trim();
+    const hint = String((event && event.instructorHint) || "").trim();
+    const instructor = hint || assignedInstructorFromStudentDb(studentName);
+    return { instructor, studentName, sessionNumber, instructorInferred: true };
   }
 
   function addCalendarSyncFailure(event, reason) {
@@ -1198,17 +1225,24 @@
   }
 
   // 캘린더에서 직접 만든(사이트를 거치지 않은) 새 일정을 제목으로 학생·회차에 매칭합니다.
-  // "[강사] 학생명 N회차" 형식을 정확히 지키고, 이름이 일치하는 학생이 한 명뿐이며,
-  // N회차가 등록 회차 범위 안에 있고 다른 이벤트와 충돌하지 않을 때만 반영합니다 —
-  // 애매하거나 형식이 어긋나면 추측하지 않고 실패 목록에 남깁니다.
+  // "[강사] 학생명 N회차"(또는 강사를 추정할 수 있는 "학생명 N회차") 형식을 따르고, 이름이
+  // 일치하는 학생이 한 명뿐이며, N회차가 등록 회차 범위 안에 있고 다른 이벤트와 충돌하지
+  // 않을 때만 반영합니다 — 애매하거나 형식이 어긋나면 추측하지 않고 실패 목록에 남깁니다.
   function tryImportCalendarEventAsNewSession(event) {
-    const parsed = parseCalendarEventTitle(event.summary);
+    const parsed = parseCalendarEventTitle(event.summary, event);
     if (!parsed) {
-      addCalendarSyncFailure(event, '제목 형식이 올바르지 않습니다. 예: "[강사명] 학생명 3회차"');
+      addCalendarSyncFailure(event, '제목 형식이 올바르지 않습니다. 예: "[강사명] 학생명 3회차" 또는 "학생명 3회차"');
       return Promise.resolve();
     }
 
-    const candidates = state.students.filter((item) => (item.name || "").trim() === parsed.studentName);
+    let candidates = state.students.filter((item) => (item.name || "").trim() === parsed.studentName);
+    // 제목에 강사가 없는 형식에서 강사를 추정했고 동명이인이 있으면, 그 강사가 맡은 학생으로 좁혀 봅니다.
+    if (parsed.instructorInferred && parsed.instructor && candidates.length > 1) {
+      const narrowed = candidates.filter(
+        (item) => (item.assignedInstructor || "").trim() === parsed.instructor
+      );
+      if (narrowed.length === 1) candidates = narrowed;
+    }
     if (candidates.length === 0) {
       addCalendarSyncFailure(event, `'${parsed.studentName}' 학생을 찾을 수 없습니다.`);
       return Promise.resolve();
@@ -4541,7 +4575,7 @@
                   state.calendarSyncFailuresExpanded
                     ? `
                 <p class="mt-1 text-xs text-amber-700">
-                  제목 형식(예: "[강사명] 학생명 3회차")을 확인하거나, 사이트에서 직접 회차를 입력해 주세요.
+                  제목 형식(예: "[강사명] 학생명 3회차" 또는 "학생명 3회차")을 확인하거나, 사이트에서 직접 회차를 입력해 주세요.
                 </p>
                 <ul class="mt-2 space-y-1 text-xs text-amber-800">
                   ${state.calendarSyncFailures
